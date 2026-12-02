@@ -1,11 +1,14 @@
 package android.content;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 public class Context {
+    public static final String LOCATION_SERVICE = "location";
+
     public static final class Registration {
         public final BroadcastReceiver receiver;
         public final IntentFilter filter;
@@ -18,6 +21,9 @@ public class Context {
 
     private final String packageName;
     private final Map<String, Context> bus;
+    public File filesDir;
+    public File cacheDir;
+    public final Map<String, Object> systemServices = new LinkedHashMap<String, Object>();
     public final List<Registration> registrations = new ArrayList<Registration>();
     public final List<Intent> sentBroadcasts = new ArrayList<Intent>();
 
@@ -35,6 +41,18 @@ public class Context {
 
     public Context getApplicationContext() {
         return this;
+    }
+
+    public File getFilesDir() {
+        return filesDir;
+    }
+
+    public File getCacheDir() {
+        return cacheDir;
+    }
+
+    public Object getSystemService(String name) {
+        return systemServices.get(name);
     }
 
     public Intent registerReceiver(BroadcastReceiver r, IntentFilter f) {

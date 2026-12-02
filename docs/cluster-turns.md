@@ -79,7 +79,7 @@ Android Auto reports a reroute as status 3. With enhanced turns on (`tbt_standar
 
 ## Lanes
 
-The car navigation keeps running under a phone's guidance with no route, and sends the lanes of each intersection it passes (`updateLaneInfo`, none marked). `NaviBridge` suppresses those calls while a phone guides; Android Auto's lanes and CarPlay's composite multi-arrow `0xF1` lanes (stem glyphs 9..33 for 2-arrow lanes and 47..54 for 3-arrow lanes, with 2-bit per-part highlight masks) go to the cluster alone.
+The car navigation keeps running under a phone's guidance with no route, and sends the lanes of each intersection it passes (`updateLaneInfo`, none marked). `NaviBridge` suppresses those calls while a phone guides; Android Auto's lanes and CarPlay's composite multi-arrow `0xF1` lanes (stem glyphs 9..33 for 2-arrow lanes and 47..54 for 3-arrow lanes, with 2-bit per-part highlight masks) go to the cluster alone. Because Gen5W clusters anchor `0xF1` slots starting from slot 0 on the left, the optional experimental `tbt_center_lanes` toggle (off by default, live) shifts `n < 8` lanes right by `(8 - n) / 2` leading zeroed slots.
 
 ## Checking on a car
 

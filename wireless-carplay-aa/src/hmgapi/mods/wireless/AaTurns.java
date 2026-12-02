@@ -123,6 +123,9 @@ final class AaTurns {
 
     /** Enhanced native cluster & AR HUD scenes (on by default). */
     boolean standardTurns = true;
+    /** Experimental: center <8 lanes in the 8-slot 0xF1 strip by padding leading blank slots. */
+    boolean centerLanes;
+    String lastRawLanes;
 
     // Destination and remaining trip
     String destName, destSent;
@@ -1150,6 +1153,7 @@ final class AaTurns {
 
     void hudBlank() {
         laneKey = "";
+        lastRawLanes = null;
         cluster.tbtSubInfo2C(0, 0, 0, 0, 0, 0, 0, 0, 0);
         byte[] lanes = new byte[81];
         lanes[0] = LANES;
@@ -1196,6 +1200,18 @@ final class AaTurns {
 
     // ---- lanes & lane-derived intersection side streets
 
+    static int lanePad(int n, boolean center) {
+        return center && n > 0 && n < 8 ? (8 - n) / 2 : 0;
+    }
+
+    void setCenterLanes(boolean c) {
+        if (this.centerLanes == c) return;
+        this.centerLanes = c;
+        if (navLive && lastRawLanes != null && lastRawLanes.length() >= 4) {
+            sendLanes(lastRawLanes);
+        }
+    }
+
     void sendLanes(String s) {
         if (s == null) s = "";
         int n = 0;
@@ -1203,23 +1219,26 @@ final class AaTurns {
             n = hexByte(s, 0);
             if (n < 0 || n > 8) return;
         }
+        int pad = lanePad(n, centerLanes);
         byte[] f = new byte[81];
         f[0] = LANES;
-        f[1] = (byte) n;
+        f[1] = (byte) (n > 0 ? pad + n : 0);
         int[] arrows = new int[n * 3];
         int arrowCount = 0;
         for (int k = 0; k < n; k++) {
             int at = k * 8 + 2;
             int b = hexByte(s, at);
             if (b < 0) return;
-            f[k + 3] = (byte) b;
+            int slot = pad + k;
+            f[slot + 3] = (byte) b;
             for (int j = 0; j < 3; j++) {
                 b = hexByte(s, at + 2 + j * 2);
                 if (b < 0) return;
-                f[k * 3 + 19 + j] = (byte) b;
+                f[slot * 3 + 19 + j] = (byte) b;
                 if (b >= 1 && b <= 8) arrows[arrowCount++] = b;
             }
         }
+        lastRawLanes = n > 0 ? s : null;
         int[] trimmed = arrowCount > 0 ? new int[arrowCount] : null;
         if (trimmed != null) System.arraycopy(arrows, 0, trimmed, 0, arrowCount);
         if (hasTurn) {
@@ -1228,9 +1247,10 @@ final class AaTurns {
             pendingLaneArrows = trimmed;
             pendingLaneAt = now();
         }
-        if (!s.equals(laneKey)) {
+        String key = pad > 0 ? ("C:" + s) : s;
+        if (!key.equals(laneKey)) {
             cluster.laneInfo(f);
-            laneKey = s;
+            laneKey = key;
             if (navLive && hasTurn && standardTurns && distance >= 0f && meters >= 0 && meters <= GUIDE_WINDOW) {
                 sendTurn();
             }

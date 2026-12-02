@@ -418,6 +418,25 @@ public final class CpTurnsTest {
         check("3-arrow composite lane: parts {47, 53, 49} and per-part color mask 62",
                 enc3[0] == 62 && enc3[1] == 47 && enc3[2] == 53 && enc3[3] == 49);
 
+        // 4b. CarPlay live lane centering (tbt_center_lanes): 2 lanes shift by pad = (8 - 2) / 2 = 3 -> slots 3..4, f[1] = 5
+        CpTurns lc = new CpTurns(new Context(), c, null);
+        lc.maneuver(maneuver(0, 2, 0, 0, 90, "Lane Rd", 200));
+        lc.routeGuidance(msg(0, U16, i(1), 1, ENUM, i(1), 10, U32, i(200), 11, STR, s("200"), 12, ENUM, i(2), 13, U16, i(0)));
+        c.calls.clear();
+        Iap2NotiMsg laneMsg = new Iap2NotiMsg();
+        Iap2NotiMsg.Iap2ObjGroup lg0 = laneMsg.new Iap2ObjGroup().add(1, ENUM, i(1)).add(2, S16, i(0));
+        Iap2NotiMsg.Iap2ObjGroup lg1 = laneMsg.new Iap2ObjGroup().add(1, ENUM, i(2)).add(2, S16, i(90)).add(3, S16, i(90));
+        laneMsg.getItemGroup().add(0, U16, i(1)).add(2, GROUPS, new Iap2NotiMsg.Iap2ObjGroup[] { lg0, lg1 });
+        lc.lanes(laneMsg);
+        expect("CarPlay 2 lanes default left-aligned (slots 0..1, f[1]=2)",
+                "lanes f102000102" + "0000000000000000000000000000" + "01000003");
+        lc.setCenterLanes(true);
+        expect("CarPlay setCenterLanes(true) live re-emits 2 lanes centered at slots 3..4 (pad=3, f[1]=5)",
+                "lanes f105000000000102" + "0000000000000000000000" + "000000000000000000" + "01000003");
+        lc.setCenterLanes(false);
+        expect("CarPlay setCenterLanes(false) live restores stock left-aligned slots 0..1 (f[1]=2)",
+                "lanes f102000102" + "0000000000000000000000000000" + "01000003");
+
         // 5. Smooth 250 ms short-unit (UNIT_M) approaching-turn countdown on CarPlay
         CpTurns.testNow = 20000L;
         Handler sh = new Handler();

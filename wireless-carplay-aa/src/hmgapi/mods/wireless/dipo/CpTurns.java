@@ -77,10 +77,14 @@ final class CpTurns {
     int hudType = -1, hudNext;
     String hudRoad;
     byte[] lastLaneFrame;
+    int lastLaneCount;
+    final int[] lastLaneStatus = new int[8], lastLaneA = new int[8], lastLaneB = new int[8], lastLaneC = new int[8];
 
     /** Enhanced native cluster & AR HUD scenes + junction side streets (on by default). */
     boolean standardTurns = true;
     boolean sideStreets = true;
+    /** Experimental: center <8 lanes in the 8-slot 0xF1 strip by padding leading blank slots. */
+    boolean centerLanes;
     boolean showingGuidance;
     int shownId = -1, shownIndex = -1, shownType = -1;
     int lastRoundaboutIcon = -1;
@@ -268,11 +272,20 @@ final class CpTurns {
         }
     }
 
+    static int lanePad(int n, boolean center) {
+        return center && n > 0 && n < 8 ? (8 - n) / 2 : 0;
+    }
+
+    void setCenterLanes(boolean c) {
+        if (this.centerLanes == c) return;
+        this.centerLanes = c;
+        if (showingGuidance && lastLaneCount > 0) emitSavedLanes();
+    }
+
     /** LaneGuidance (122): up to 8 lanes encoded with Gen5W composite multi-arrow glyphs (0xF1). */
     void lanes(Iap2NotiMsg msg) {
         Iap2NotiMsg.Iap2ObjGroup g = msg == null ? null : msg.getItemGroup();
         if (g == null) return;
-        int[] status = new int[8], a = new int[8], b = new int[8], c = new int[8];
         int n = 0;
         Iap2NotiMsg.Iap2ObjGroup[] lanes = null;
         for (int k = 0; k < g.getItemCnt(); k++) {
@@ -282,21 +295,29 @@ final class CpTurns {
         if (lanes != null) {
             for (int k = 0; k < lanes.length && n < 8; k++) {
                 int[] one = laneOne(lanes[k]);
-                status[n] = one[0];
-                a[n] = one[1];
-                b[n] = one[2];
-                c[n] = one[3];
+                lastLaneStatus[n] = one[0];
+                lastLaneA[n] = one[1];
+                lastLaneB[n] = one[2];
+                lastLaneC[n] = one[3];
                 n++;
             }
         }
+        lastLaneCount = n;
+        emitSavedLanes();
+    }
+
+    private void emitSavedLanes() {
+        int n = lastLaneCount;
+        int pad = lanePad(n, centerLanes);
         byte[] f = new byte[81];
         f[0] = (byte) 0xF1;
-        f[1] = (byte) n;
+        f[1] = (byte) (n > 0 ? pad + n : 0);
         for (int k = 0; k < n; k++) {
-            f[k + 3] = (byte) status[k];
-            f[k * 3 + 19] = (byte) a[k];
-            f[k * 3 + 20] = (byte) b[k];
-            f[k * 3 + 21] = (byte) c[k];
+            int slot = pad + k;
+            f[slot + 3] = (byte) lastLaneStatus[k];
+            f[slot * 3 + 19] = (byte) lastLaneA[k];
+            f[slot * 3 + 20] = (byte) lastLaneB[k];
+            f[slot * 3 + 21] = (byte) lastLaneC[k];
         }
         if (lastLaneFrame != null && Arrays.equals(lastLaneFrame, f)) return;
         lastLaneFrame = f;
@@ -1111,6 +1132,7 @@ final class CpTurns {
 
     void hudBlank() {
         lastLaneFrame = null;
+        lastLaneCount = 0;
         cluster.tbtSubInfo2C(0, 0, 0, 0, 0, 0, 0, 0, 0);
         byte[] lanes = new byte[81];
         lanes[0] = (byte) 0xF1;

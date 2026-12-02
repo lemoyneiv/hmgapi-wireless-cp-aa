@@ -286,11 +286,15 @@ public final class Wireless extends ModEntry {
                                     turns.put(receiver, t = new AaTurns(app.context, c, handler));
                                     t.unitCacheMs = 2000L;
                                     t.standardTurns = mod.settingBoolean("tbt_standard", true);
+                                    t.centerLanes = mod.settingBoolean("tbt_center_lanes", false);
                                     mod.log("Android Auto: navigation callback received; cluster bridge created"
                                             + (t.standardTurns ? " (standard turns)" : " (projection icons)"));
                                 }
                             }
-                            if (t != null) OnTurns.this.run(t, args);
+                            if (t != null) {
+                                t.setCenterLanes(mod.settingBoolean("tbt_center_lanes", false));
+                                OnTurns.this.run(t, args);
+                            }
                         } catch (Throwable x) {
                             mod.error("Android Auto turn-by-turn", x);
                         }

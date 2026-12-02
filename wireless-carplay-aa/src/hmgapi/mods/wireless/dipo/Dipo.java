@@ -153,6 +153,7 @@ public final class Dipo {
         }, turnsHandler);
         turns.unitCacheMs = 2000L;
         turns.standardTurns = mod.settingBoolean("tbt_standard", true);
+        turns.centerLanes = mod.settingBoolean("tbt_center_lanes", false);
         log("CarPlay: turn-by-turn to the cluster (" + (turns.standardTurns ? "enhanced native scenes" : "projection icons") + ")");
         rg = new RgListener();
         mod.hook(app.classLoader, "dipo.iap2_proxy.stop_route_guidance", new MethodHook() {
@@ -190,6 +191,9 @@ public final class Dipo {
             @Override
             public void run() {
                 try {
+                    if (turns != null && mod != null) {
+                        turns.setCenterLanes(mod.settingBoolean("tbt_center_lanes", false));
+                    }
                     run.run();
                 } catch (Throwable x) {
                     error("CarPlay turn-by-turn", x);

@@ -56,7 +56,7 @@ final class NaviBridge {
     static final String PT_TBT_INFO = "update_tbt_info";
     static final String PT_SUB_INFO = "update_tbt_sub_info";
     static final String PT_SUB_INFO_B = "update_tbt_sub_info_b";
-    static final String[] COMPASS_POINTS = { PT_TBT_INFO, PT_SUB_INFO, PT_SUB_INFO_B };
+    static final String[] COMPASS_POINTS = { PT_SUB_INFO, PT_SUB_INFO_B };
     static final String PT_TRAP_INT = "framework.navigation_cluster.update_tbt_trap_info";
     static final String PT_TRAP_NEW = "framework.navigation_cluster.update_tbt_trap_info_new";
     static final String PT_TRAP_CLS = "framework.navi_tbt_trap_info";
@@ -364,14 +364,10 @@ final class NaviBridge {
 
     private float recordCompassLocked(String point, Object[] args, long nowMs) {
         if (args == null) return Float.NaN;
-        float deg = Float.NaN;
-        if (PT_SUB_INFO.equals(point) || PT_SUB_INFO_B.equals(point)) {
-            deg = AaCompass.extractSubInfoBearing(args);
-            if (!Float.isNaN(deg)) hasSubCompass = true;
-        } else if (PT_TBT_INFO.equals(point) && !hasSubCompass) {
-            deg = AaCompass.extractTbtInfoFallbackBearing(args);
-        }
+        if (!PT_SUB_INFO.equals(point) && !PT_SUB_INFO_B.equals(point)) return Float.NaN;
+        float deg = AaCompass.extractSubInfoBearing(args);
         if (Float.isNaN(deg)) return Float.NaN;
+        hasSubCompass = true;
         boolean changed = Float.isNaN(lastCompassDeg) || angularDiff(deg, lastCompassDeg) >= 0.05f;
         lastCompassDeg = deg;
         if (!mod.enabled() || !mod.settingBoolean("aa_compass", true)) return Float.NaN;

@@ -464,6 +464,26 @@ public final class AaTurnsTest {
         expect("near TURN re-emits tbtInfo with lane-derived sideStreets 2065 (0x811)",
                 "lanes f10300010102" + "00000000000000000000000000" + "07000001000003",
                 "tbt 13 2065 90.0 394.0 0 0 3 20 0", "2c 3 0 394 0 0 0 0 0 0");
+
+        // Experimental live lane centering (tbt_center_lanes): pad = (8 - n) / 2 -> 3 lanes shift by pad=2 (f[1]=5)
+        check("lanePad: off=0, n=0->0, n=2->3, n=3->2, n=4->2, n=5->1, n=6->1, n=7->0, n=8->0",
+                AaTurns.lanePad(3, false) == 0
+                        && AaTurns.lanePad(0, true) == 0
+                        && AaTurns.lanePad(2, true) == 3
+                        && AaTurns.lanePad(3, true) == 2
+                        && AaTurns.lanePad(4, true) == 2
+                        && AaTurns.lanePad(5, true) == 1
+                        && AaTurns.lanePad(6, true) == 1
+                        && AaTurns.lanePad(7, true) == 0
+                        && AaTurns.lanePad(8, true) == 0);
+        x.setCenterLanes(true);
+        expect("enabling setCenterLanes(true) live re-emits saved 3 lanes centered at slots 2..4 (f[1]=5) while preserving sideStreets",
+                "lanes f105000000010102" + "0000000000000000000000" + "000000000000" + "07000001000003",
+                "tbt 13 2065 90.0 394.0 0 0 3 20 0", "2c 3 0 394 0 0 0 0 0 0");
+        x.setCenterLanes(false);
+        expect("disabling setCenterLanes(false) live restores stock left-aligned slots 0..2 (f[1]=3)",
+                "lanes f10300010102" + "00000000000000000000000000" + "07000001000003",
+                "tbt 13 2065 90.0 394.0 0 0 3 20 0", "2c 3 0 394 0 0 0 0 0 0");
     }
 
     static void testSmoothAndCompass() {

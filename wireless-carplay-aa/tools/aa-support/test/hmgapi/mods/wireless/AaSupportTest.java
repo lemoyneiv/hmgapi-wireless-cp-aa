@@ -331,6 +331,8 @@ public final class AaSupportTest {
 
         // 1. Idle stock navigation emits DisplayType 8 compass + 65 mph trap frames: passed through & captured
         MethodHook.Param p1 = hTbt.beforeMethod(mTbt, target, 8, 0, 225f);
+        check(Float.isNaN(bridge.lastCompassDeg()),
+                "DisplayType 8 updateTBTInfo direction (neutral turn arrow) is never treated as car compass heading");
         MethodHook.Param p2 = hSub.beforeMethod(mSub, target, 0f, -3, 15, -1, -1, -1, -1, 225f, 0, -1);
         check(!hTbt.skipsOriginal(), "idle stock compass passes through");
         check(bridge.lastCompassDeg() == 135f, "cluster 225.0 deg CCW converts to 135.0 deg SE true bearing");
