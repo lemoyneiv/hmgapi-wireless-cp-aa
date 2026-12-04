@@ -144,13 +144,16 @@ public final class AaCompassTest {
         check(Float.isNaN(AaCompass.extractSubInfoBearing(subErr)), "directionErr != 0 rejected");
         check(Float.isNaN(AaCompass.extractSubInfoBearing(new Object[] { 0f })), "short args rejected");
 
-        // Sensor array augmentation
+        // Sensor array & COMPASS_FUSION locationCharacterization augmentation
         int[] stock = { 1, 3, 10, 13 };
         int[] added = AaCompass.withSensor(stock, AaCompass.SENSOR_COMPASS);
         check(Arrays.equals(added, new int[] { 1, 3, 10, 13, 2 }), "SENSOR_COMPASS (2) appended once");
         check(AaCompass.withSensor(added, AaCompass.SENSOR_COMPASS) == added, "withSensor is idempotent");
         check(Arrays.equals(AaCompass.withSensor(null, AaCompass.SENSOR_COMPASS), new int[] { 2 }),
                 "null sensor array handled safely");
+        check(AaCompass.withCompassFusion(128) == 136, "DEAD_RECKONED (128) -> DEAD_RECKONED | COMPASS_FUSION (136)");
+        check(AaCompass.withCompassFusion(256) == 136, "RAW_GNSS_ONLY (256) cleared when promoting to DEAD_RECKONED | COMPASS_FUSION");
+        check(AaCompass.withCompassFusion(136) == 136, "withCompassFusion is idempotent");
     }
 
     private static void testCoordinatorTimingAndStop() throws Throwable {
@@ -215,6 +218,8 @@ public final class AaCompassTest {
         mod.modEnabled = false;
         Thread.sleep(90L);
         check(!coord2.isSessionActive(), "disabling mod exits worker automatically");
+        check("".equals(System.getProperty(AaCompass.PROP_AA_COMPASS_E6, "")),
+                "disabling mod clears hmgapi.aa.compass_e6 JVM property");
         coord2.stopSession();
     }
 
@@ -255,6 +260,8 @@ public final class AaCompassTest {
         MethodHook.Param initParam = sensorInit.before(sensorSource, 0, 99L, offered, 128, new int[0], new int[0]);
         check(Arrays.equals((int[]) initParam.args[2], new int[] { 1, 3, 10, 13, 2 }),
                 "gpm.sensor_source.init advertises SENSOR_COMPASS (2)");
+        check(Integer.valueOf(136).equals(initParam.args[3]),
+                "gpm.sensor_source.init upgrades locationCharacterization from DEAD_RECKONED (128) to 136 (+COMPASS_FUSION)");
         sensorInit.afterResult(sensorSource, Boolean.FALSE, initParam.args);
         check(!coord.isSessionActive() && sensorSource.snapshot().isEmpty(),
                 "failed SensorSource.init does not start compass sender");
@@ -315,31 +322,41 @@ public final class AaCompassTest {
             check(savedFile.isFile() && AaCompass.readPersistedBearingE6(savedFile) == 97500000,
                     "parked heading (97.5 deg -> 97_500_000 e6) persisted atomically to GPM filesDir");
 
-            // --- Boot 2 (Cold Boot in Garage): com.mnsoft.navi is completely silent (033129 / 183252 bug) ---
+            // --- Boot 2 (183211 / 184551 reproduction): Application Context has empty LocationManager, while
+            //     GalReceiverService (in ActivityThread.mServices) owns a separate per-ContextImpl LocationManager! ---
             AaCompass.testNow = 20000L;
             Map<String, Context> bus2 = new LinkedHashMap<String, Context>();
-            Context gpmCtx2 = new Context(Wireless.GPM, bus2);
-            gpmCtx2.filesDir = tmpDir;
-            FakeLocationManager fakeLm = new FakeLocationManager();
-            gpmCtx2.systemServices.put(Context.LOCATION_SERVICE, fakeLm);
-            ModContext gpmMod2 = new ModContext();
+            Context gpmAppCtx2 = new Context(Wireless.GPM, bus2);
+            gpmAppCtx2.filesDir = tmpDir;
+            FakeLocationManager emptyAppLm = new FakeLocationManager();
+            gpmAppCtx2.systemServices.put(Context.LOCATION_SERVICE, emptyAppLm);
 
-            AaCompass.Coordinator coord2 = AaCompass.installGpm(gpmMod2, new LoadedApp(Wireless.GPM, gpmCtx2));
+            Context galServiceCtx2 = new Context("com.google.android.projection.service.GalReceiverService");
+            FakeLocationManager serviceLm = new FakeLocationManager();
+            galServiceCtx2.systemServices.put(Context.LOCATION_SERVICE, serviceLm);
+
+            android.app.ActivityThread at = new android.app.ActivityThread();
+            at.mInitialApplication = gpmAppCtx2;
+            at.mServices.put("binder-gal-service", galServiceCtx2);
+            android.app.ActivityThread.current = at;
+
+            ModContext gpmMod2 = new ModContext();
+            AaCompass.Coordinator coord2 = AaCompass.installGpm(gpmMod2, new LoadedApp(Wireless.GPM, gpmAppCtx2));
             check(coord2.cachedBearingE6() == 97500000,
                     "cold-boot GPM immediately restores persisted 97.5 deg heading at t=0ms without com.mnsoft.navi");
+            check("97500000".equals(System.getProperty(AaCompass.PROP_AA_COMPASS_E6)),
+                    "persisted 97.5 deg heading published immediately to hmgapi.aa.compass_e6");
 
             // Uninitialized 0.0 deg stationary wake reset (171218 bug) MUST be ignored while parked at 97.5 deg!
-            gpmCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 0.0f));
+            gpmAppCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 0.0f));
             check(coord2.cachedBearingE6() == 97500000,
                     "stationary 0.0 deg wake reset ignored when persisted heading (97.5 deg) > 30 deg from North");
 
             // Stationary NAVI_GPS_CHANGED (0 deg) while parked MUST also be ignored!
-            gpmCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 0));
+            gpmAppCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 0));
             check(coord2.cachedBearingE6() == 97500000,
                     "stationary NAVI_GPS_CHANGED 0 deg ignored while parked");
 
-            // Start AA session: persisted 97.5 deg is sent immediately, AND late LocationListener (initLocationSensors)
-            // registered after SensorSource.init gets wrapped automatically!
             MethodHook sensorInit2 = gpmMod2.hooks.get("gpm.sensor_source.init");
             SubSensorSource ss2 = new SubSensorSource();
             ss2.latch = new CountDownLatch(1);
@@ -349,29 +366,30 @@ public final class AaCompassTest {
                             && ss2.snapshot().get(0).equals("97500000:false:0:false:0"),
                     "cold-boot AA session immediately sends persisted 97.5 deg compass packet");
 
-            // Register GPM's GPS LocationListener (simulating g : initLocationSensors +0.5s after setSensorSource)
+            // Register GPM's GPS LocationListener on GalReceiverService's separate LocationManager (+690ms in 183211)
             RecordingGpmLocationListener gpmLocListener = new RecordingGpmLocationListener();
-            FakeListenerTransport transport = fakeLm.requestUpdates(gpmLocListener);
-            check(AaCompass.wrapLocationListeners(gpmCtx2, coord2, gpmMod2) == 1,
-                    "StationaryBearingFilter wraps GPM LocationManager ListenerTransport");
-            check(AaCompass.wrapLocationListeners(gpmCtx2, coord2, gpmMod2) == 0,
-                    "wrapLocationListeners is idempotent");
+            FakeListenerTransport transport = serviceLm.requestUpdates(gpmLocListener);
+            check(emptyAppLm.mListeners.isEmpty() && serviceLm.mListeners.size() == 1,
+                    "GalReceiverService LocationListener lives on Service's separate LocationManager");
+            check(AaCompass.wrapLocationListeners(gpmAppCtx2, ss2, coord2, gpmMod2) == 1,
+                    "wrapLocationListeners discovers GalReceiverService's LocationManager via ActivityThread.mServices");
+            check(AaCompass.wrapLocationListeners(gpmAppCtx2, ss2, coord2, gpmMod2) == 0,
+                    "wrapLocationListeners is idempotent across multiple Contexts");
 
-            // Stationary GPS fix (speed = 0.0 m/s, bogus bearing = 0.0 deg): bearing stripped so Maps uses SENSOR_COMPASS!
-            Location parkedLoc = new Location("gps");
-            parkedLoc.setSpeed(0.0f);
-            parkedLoc.setBearing(0.0f);
-            transport.deliver(parkedLoc);
-            check(gpmLocListener.seen.get(0).equals("0.0:false:-1.0"),
-                    "stationary GPS fix (< 2 m/s) strips Location.bearing so Google Maps uses SENSOR_COMPASS");
+            // Stationary GPS fix WITHOUT bearing (speed = 0.0 m/s, hasBearing = false): stamps 97.5 deg without mutating caller!
+            Location parkedNoBrg = new Location("gps");
+            parkedNoBrg.setSpeed(0.0f);
+            transport.deliver(parkedNoBrg);
+            check(!parkedNoBrg.hasBearing() && gpmLocListener.seen.get(0).equals("0.0:true:97.5"),
+                    "stationary bearing-less GPS fix (< 2 m/s) is stamped with 97.5 deg car compass heading");
 
-            // Creeping out of parking spot in Reverse (speed = 1.2 m/s, GPS track = 277.5 deg): still stripped (< 2 m/s)!
+            // Creeping out of parking spot in Reverse (speed = 1.2 m/s, noisy GPS track = 277.5 deg): stamped with 97.5 deg!
             Location creepLoc = new Location("gps");
             creepLoc.setSpeed(1.2f);
             creepLoc.setBearing(277.5f);
             transport.deliver(creepLoc);
-            check(gpmLocListener.seen.get(1).equals("1.2:false:-1.0"),
-                    "low-speed parking maneuver (1.2 m/s < 2.0 m/s) strips noisy GPS track bearing");
+            check(creepLoc.getBearing() == 277.5f && gpmLocListener.seen.get(1).equals("1.2:true:97.5"),
+                    "low-speed parking maneuver (1.2 m/s < 2.0 m/s) overrides noisy GPS track with 97.5 deg car compass");
 
             // Driving at 8.5 m/s with com.mnsoft.navi still silent (> 5 s since any CAR_COMPASS):
             // 1) Location.bearing (277.5 deg) is preserved intact for Google Maps!
@@ -388,32 +406,34 @@ public final class AaCompassTest {
 
             // Moving NAVI_GPS_CHANGED (185 deg) while sub-info is still silent also updates fallback!
             AaCompass.testNow = 31000L;
-            gpmCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 185));
+            gpmAppCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 185));
             check(coord2.cachedBearingE6() == 185000000,
                     "moving NAVI_GPS_CHANGED updates heading when com.mnsoft.navi sub-info is absent");
 
             // Once com.mnsoft.navi emits dead-reckoned CAR_COMPASS (187.5 deg), NAVI_GPS_CHANGED defers to it!
             AaCompass.testNow = 31500L;
-            gpmCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 187.5f));
+            gpmAppCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 187.5f));
             AaCompass.testNow = 32500L;
-            gpmCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 170));
+            gpmAppCtx2.deliver(new Intent(AaCompass.NAVI_GPS_ACTION).putExtra(AaCompass.NAVI_HEADING_EXTRA, 170));
             check(coord2.cachedBearingE6() == 187500000,
                     "fresh dead-reckoned CAR_COMPASS takes priority over coarse NAVI_GPS_CHANGED");
 
             // Genuine North (0.0 deg) IS accepted once vehicle has moved on this boot!
             AaCompass.testNow = 33000L;
-            gpmCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 0.0f));
+            gpmAppCtx2.deliver(new Intent(AaCompass.ACTION_CAR_COMPASS).putExtra(AaCompass.EXTRA_BEARING_DEG, 0.0f));
             check(coord2.cachedBearingE6() == 0,
                     "genuine 0.0 deg North accepted once vehicle movement has occurred");
 
             // Verify LocationManager.removeUpdates(originalListener) still finds and removes the transport cleanly!
-            check(fakeLm.removeUpdates(gpmLocListener) == transport && fakeLm.mListeners.isEmpty(),
+            check(serviceLm.removeUpdates(gpmLocListener) == transport && serviceLm.mListeners.isEmpty(),
                     "LocationManager.removeUpdates(originalListener) succeeds cleanly on AA teardown");
 
             coord2.stopSession();
             check(AaCompass.readPersistedBearingE6(savedFile) == 0,
                     "stopSession flushes final heading to disk");
         } finally {
+            android.app.ActivityThread.current = null;
+            System.setProperty(AaCompass.PROP_AA_COMPASS_E6, "");
             AaCompass.testNow = -1L;
             File[] children = tmpDir.listFiles();
             if (children != null) {

@@ -8,6 +8,15 @@ public class Location {
 
     public Location(String provider) {}
 
+    public Location(Location other) {
+        if (other != null) {
+            this.hasSpeed = other.hasSpeed;
+            this.speed = other.speed;
+            this.hasBearing = other.hasBearing;
+            this.bearing = other.bearing;
+        }
+    }
+
     public boolean hasSpeed() {
         return hasSpeed;
     }

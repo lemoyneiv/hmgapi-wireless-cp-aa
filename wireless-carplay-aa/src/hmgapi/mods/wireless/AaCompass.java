@@ -17,6 +17,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 
 import hmgapi.hook.LoadedApp;
@@ -38,9 +41,12 @@ import hmgapi.hook.ModContext;
  *       resets when a prior non-North heading is cached.</li>
  *   <li>Falls back to {@code NAVI_GPS_CHANGED} / {@code Location} course while moving
  *       ({@code >= 2 m/s}) if stock navigation has not emitted cluster sub-info within 5 s.</li>
- *   <li>Strips raw GPS {@code Location.removeBearing()} below {@code 2 m/s} in {@code HKMC_GPM}
- *       whenever a valid car compass heading is active, so stationary {@code SENSOR_LOCATION}
- *       packets do not override {@code SENSOR_COMPASS} in Google Maps.</li>
+ *   <li>Advertises {@code COMPASS_FUSION} ({@code 8}) alongside {@code DEAD_RECKONED} ({@code 128})
+ *       in {@code SensorSource.init}, discovers all per-{@code ContextImpl} {@code LocationManager}
+ *       instances across {@code ActivityThread.mServices} (including {@code GalReceiverService}) and
+ *       {@code SensorSource}, and stamps the active car compass heading onto stationary
+ *       ({@code < 2 m/s}) {@code Location} updates so 1 Hz parked GPS ticks lock Google Maps to
+ *       the car's exact heading instead of overriding {@code SENSOR_COMPASS}.</li>
  * </ul>
  *
  * Stock {@code libautoreceiver_infobank.so} already accepts sensor types 1..21, so this
@@ -48,6 +54,9 @@ import hmgapi.hook.ModContext;
  */
 final class AaCompass {
     static final int SENSOR_COMPASS = 2;
+    static final int LOC_CHAR_COMPASS_FUSION = 8;
+    static final int LOC_CHAR_DEAD_RECKONED = 128;
+    static final int LOC_CHAR_RAW_GNSS_ONLY = 256;
     static final long WARMUP_MS = 250L;
     static final int WARMUP_SENDS = 6;
     static final long REPEAT_MS = 900L;
@@ -57,6 +66,7 @@ final class AaCompass {
     static final float STATIONARY_SPEED_MPS = 2.0f;
     static final float ZERO_RESET_GUARD_DEG = 30.0f;
     static final String PERSIST_FILE_NAME = "aa_car_compass.txt";
+    static final String PROP_AA_COMPASS_E6 = "hmgapi.aa.compass_e6";
 
     static final String ACTION_CAR_COMPASS = "hmgapi.mods.wireless.CAR_COMPASS";
     static final String ACTION_REQUEST_COMPASS = "hmgapi.mods.wireless.REQUEST_COMPASS";
@@ -128,6 +138,22 @@ final class AaCompass {
         System.arraycopy(in, 0, out, 0, in.length);
         out[in.length] = type;
         return out;
+    }
+
+    /**
+     * Adds {@code COMPASS_FUSION (8)} and {@code DEAD_RECKONED (128)} to {@code SensorSource.init}'s
+     * {@code locationCharacterization} bitmask while clearing mutually exclusive {@code RAW_GNSS_ONLY (256)}.
+     */
+    static int withCompassFusion(int locChar) {
+        return (locChar & ~LOC_CHAR_RAW_GNSS_ONLY) | LOC_CHAR_DEAD_RECKONED | LOC_CHAR_COMPASS_FUSION;
+    }
+
+    static void publishCompassPropertyE6(int bearingE6) {
+        try {
+            System.setProperty(PROP_AA_COMPASS_E6,
+                    (bearingE6 >= 0 && bearingE6 < 360000000) ? Integer.toString(bearingE6) : "");
+        } catch (Throwable ignored) {
+        }
     }
 
     /** Resolves {@code SensorSource.nativeReportCompassData(int, boolean, int, boolean, int)}. */
@@ -236,19 +262,27 @@ final class AaCompass {
     static Coordinator installGpm(final ModContext mod, final LoadedApp app) {
         final Coordinator coord = new Coordinator(WARMUP_MS, REPEAT_MS);
         final ClassLoader cl = app.classLoader;
+        coord.bindMod(mod);
         coord.initPersistence(resolvePersistFile(app.context));
         ensureReceiver(app.context, coord);
-        wrapLocationListeners(app.context, coord, mod);
+        wrapLocationListeners(app.context, null, coord, mod);
         requestCarCompass(app.context);
 
         mod.hook(cl, "gpm.sensor_source.init", new MethodHook() {
             @Override
             protected void beforeHookedMethod(Param p) {
-                if (!mod.enabled() || !mod.settingBoolean("aa_compass", true)) return;
+                if (!mod.enabled() || !mod.settingBoolean("aa_compass", true)) {
+                    publishCompassPropertyE6(-1);
+                    return;
+                }
+                coord.bindMod(mod);
                 coord.initPersistence(resolvePersistFile(app.context));
                 ensureReceiver(app.context, coord);
                 if (p.args != null && p.args.length >= 3 && p.args[2] instanceof int[]) {
                     p.args[2] = withSensor((int[]) p.args[2], SENSOR_COMPASS);
+                }
+                if (p.args != null && p.args.length >= 4 && p.args[3] instanceof Integer) {
+                    p.args[3] = Integer.valueOf(withCompassFusion(((Integer) p.args[3]).intValue()));
                 }
             }
 
@@ -259,8 +293,8 @@ final class AaCompass {
                 try {
                     final Object sensorSource = p.thisObject;
                     final Method report = findReportCompassMethod(sensorSource);
-                    wrapLocationListeners(app.context, coord, mod);
-                    coord.startSession(mod, app.context, new Sink() {
+                    wrapLocationListeners(app.context, sensorSource, coord, mod);
+                    coord.startSession(mod, app.context, sensorSource, new Sink() {
                         @Override
                         public int sendCompass(int bearingE6) throws Exception {
                             Object r = report.invoke(sensorSource,
@@ -319,18 +353,190 @@ final class AaCompass {
         }
     }
 
-    /**
-     * Wraps active {@link LocationListener} transports inside {@code HKMC_GPM}'s
-     * {@code LocationManager} while keeping {@code mListeners} keys untouched so
-     * {@code removeUpdates(listener)} continues to work cleanly on teardown.
-     */
-    @SuppressWarnings("unchecked")
     static int wrapLocationListeners(Context context, Coordinator coord, ModContext mod) {
-        if (context == null || coord == null || mod == null) return 0;
+        return wrapLocationListeners(context, null, coord, mod);
+    }
+
+    /**
+     * Wraps active {@link LocationListener} transports across all {@code LocationManager}
+     * instances in {@code HKMC_GPM} (including per-{@code ContextImpl} managers owned by
+     * {@code GalReceiverService} in {@code ActivityThread.mServices} and collectors referenced
+     * from {@code sensorSource}), while preserving {@code mListeners} keys so
+     * {@code removeUpdates(listener)} succeeds cleanly on teardown.
+     */
+    static int wrapLocationListeners(Context context, Object sensorSource, Coordinator coord, ModContext mod) {
+        if (coord == null || mod == null) return 0;
+        List<Context> contexts = new ArrayList<Context>();
+        List<Object> managers = new ArrayList<Object>();
+
+        addContextCandidate(contexts, context);
+        collectActivityThreadContexts(contexts);
+        collectSensorSourceCandidates(sensorSource, contexts, managers);
+
+        for (int i = 0; i < contexts.size(); i++) {
+            Context c = contexts.get(i);
+            try {
+                Object lm = c.getSystemService(Context.LOCATION_SERVICE);
+                addIdentityUnique(managers, lm);
+            } catch (Throwable ignored) {
+            }
+        }
+
+        int wrapped = 0;
+        for (int i = 0; i < managers.size(); i++) {
+            wrapped += wrapSingleLocationManager(managers.get(i), coord, mod);
+        }
+        return wrapped;
+    }
+
+    private static void addIdentityUnique(List<Object> list, Object item) {
+        if (item == null) return;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == item) return;
+        }
+        list.add(item);
+    }
+
+    private static void addContextCandidate(List<Context> list, Context ctx) {
+        if (ctx == null) return;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == ctx) return;
+        }
+        list.add(ctx);
         try {
-            Context appCtx = context.getApplicationContext();
-            Object lm = (appCtx != null ? appCtx : context).getSystemService(Context.LOCATION_SERVICE);
-            if (lm == null) return 0;
+            Context appCtx = ctx.getApplicationContext();
+            if (appCtx != null && appCtx != ctx) {
+                addContextCandidate(list, appCtx);
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Method base = ctx.getClass().getMethod("getBaseContext");
+            Object b = base.invoke(ctx);
+            if (b instanceof Context && b != ctx) {
+                addContextCandidate(list, (Context) b);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void collectActivityThreadContexts(List<Context> out) {
+        try {
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Method cur = atCls.getDeclaredMethod("currentActivityThread");
+            cur.setAccessible(true);
+            Object at = cur.invoke(null);
+            if (at == null) return;
+
+            try {
+                Field initApp = atCls.getDeclaredField("mInitialApplication");
+                initApp.setAccessible(true);
+                Object v = initApp.get(at);
+                if (v instanceof Context) addContextCandidate(out, (Context) v);
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                Field svcs = atCls.getDeclaredField("mServices");
+                svcs.setAccessible(true);
+                Object raw = svcs.get(at);
+                if (raw instanceof Map) {
+                    Collection<?> vals = ((Map<?, ?>) raw).values();
+                    for (Object svc : vals.toArray()) {
+                        if (svc instanceof Context) addContextCandidate(out, (Context) svc);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                Field acts = atCls.getDeclaredField("mActivities");
+                acts.setAccessible(true);
+                Object raw = acts.get(at);
+                if (raw instanceof Map) {
+                    Collection<?> vals = ((Map<?, ?>) raw).values();
+                    for (Object rec : vals.toArray()) {
+                        if (rec == null) continue;
+                        if (rec instanceof Context) {
+                            addContextCandidate(out, (Context) rec);
+                            continue;
+                        }
+                        try {
+                            Field af = rec.getClass().getDeclaredField("activity");
+                            af.setAccessible(true);
+                            Object act = af.get(rec);
+                            if (act instanceof Context) addContextCandidate(out, (Context) act);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void collectSensorSourceCandidates(Object root, List<Context> contexts, List<Object> managers) {
+        if (root == null) return;
+        List<Object> level1 = new ArrayList<Object>();
+        scanObjectFields(root, contexts, managers, level1);
+        for (int i = 0; i < level1.size(); i++) {
+            scanObjectFields(level1.get(i), contexts, managers, null);
+        }
+    }
+
+    private static void scanObjectFields(Object obj, List<Context> contexts, List<Object> managers, List<Object> nextHop) {
+        if (obj == null) return;
+        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            String cname = c.getName();
+            if (cname.startsWith("java.") || cname.startsWith("android.")) break;
+            Field[] fields;
+            try {
+                fields = c.getDeclaredFields();
+            } catch (Throwable t) {
+                break;
+            }
+            for (int i = 0; i < fields.length; i++) {
+                Field f = fields[i];
+                if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()) continue;
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(obj);
+                    if (val == null) continue;
+                    if (val instanceof Context) {
+                        addContextCandidate(contexts, (Context) val);
+                    } else if ("android.location.LocationManager".equals(val.getClass().getName())
+                            || hasListenersMapField(val.getClass())) {
+                        addIdentityUnique(managers, val);
+                    } else if (nextHop != null) {
+                        String vname = val.getClass().getName();
+                        if (vname.startsWith("com.google.android.projection.")
+                                || vname.startsWith("com.hkmc.")
+                                || vname.startsWith("com.infobank.")) {
+                            addIdentityUnique(nextHop, val);
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean hasListenersMapField(Class<?> cls) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField("mListeners");
+                if (Map.class.isAssignableFrom(f.getType())) return true;
+            } catch (NoSuchFieldException ignored) {
+            }
+        }
+        return false;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static int wrapSingleLocationManager(Object lm, Coordinator coord, ModContext mod) {
+        if (lm == null) return 0;
+        try {
             Field mapField = findListenersMapField(lm.getClass());
             if (mapField == null) return 0;
             Object rawMap = mapField.get(lm);
@@ -402,9 +608,10 @@ final class AaCompass {
     }
 
     /**
-     * Strips noisy stationary GPS {@code bearing} below {@code 2 m/s} when a valid car compass
-     * heading is cached, preventing {@code LocationData.bearing} from overriding
-     * {@code SENSOR_COMPASS} in Google Maps while parked or creeping out of a stall.
+     * Stamps the car's dead-reckoned compass bearing onto stationary ({@code < 2 m/s}) GPS
+     * {@code Location} updates (defensive copy, never mutating the caller's instance) so
+     * 1 Hz parked {@code SENSOR_LOCATION} packets reinforce {@code SENSOR_COMPASS} in Google Maps
+     * instead of unlocking or spinning the map heading while parked or creeping in a stall.
      */
     static final class StationaryBearingFilter implements LocationListener {
         private final LocationListener delegate;
@@ -425,8 +632,12 @@ final class AaCompass {
                 boolean hasBrg = loc.hasBearing();
                 float brg = hasBrg ? loc.getBearing() : Float.NaN;
                 coord.onGpsSample(hasSpd, spd, hasBrg, brg);
-                if ((!hasSpd || spd < STATIONARY_SPEED_MPS) && coord.cachedBearingE6() >= 0 && hasBrg) {
-                    loc.removeBearing();
+                int cachedE6 = coord.cachedBearingE6();
+                if ((!hasSpd || spd < STATIONARY_SPEED_MPS) && cachedE6 >= 0) {
+                    Location stamped = new Location(loc);
+                    stamped.setBearing(cachedE6 / 1000000.0f);
+                    delegate.onLocationChanged(stamped);
+                    return;
                 }
             }
             delegate.onLocationChanged(loc);
@@ -459,6 +670,7 @@ final class AaCompass {
         private final long warmupMs;
         private final long repeatMs;
 
+        private ModContext boundMod;
         private int bearingE6 = -1;
         private int bearingSeq;
         private long lastSubCompassAt = -1000000L;
@@ -473,6 +685,7 @@ final class AaCompass {
 
         private Sink sink;
         private Context sessionContext;
+        private Object sessionSensorSource;
         private long sessionGen;
         private Thread worker;
         private boolean receiverRegistered;
@@ -480,6 +693,19 @@ final class AaCompass {
         Coordinator(long warmupMs, long repeatMs) {
             this.warmupMs = Math.max(1L, warmupMs);
             this.repeatMs = Math.max(1L, repeatMs);
+        }
+
+        void bindMod(ModContext mod) {
+            int toPublish;
+            synchronized (lock) {
+                boundMod = mod;
+                toPublish = isCompassEnabledLocked() ? bearingE6 : -1;
+            }
+            publishCompassPropertyE6(toPublish);
+        }
+
+        private boolean isCompassEnabledLocked() {
+            return boundMod == null || (boundMod.enabled() && boundMod.settingBoolean("aa_compass", true));
         }
 
         void initPersistence(File file) {
@@ -492,6 +718,7 @@ final class AaCompass {
             }
             loaded = readPersistedBearingE6(file);
             if (loaded < 0) return;
+            int toPublish = -1;
             synchronized (lock) {
                 lastPersistedE6 = loaded;
                 if (bearingE6 < 0) {
@@ -499,7 +726,9 @@ final class AaCompass {
                     bearingSeq++;
                     lock.notifyAll();
                 }
+                if (isCompassEnabledLocked()) toPublish = bearingE6;
             }
+            if (toPublish >= 0) publishCompassPropertyE6(toPublish);
         }
 
         boolean claimReceiverRegistration() {
@@ -533,6 +762,8 @@ final class AaCompass {
             if (e6 < 0) return;
             long now = nowMs();
             boolean spawnIdleSave = false;
+            int toPublish = -1;
+            boolean changedHeading = false;
             synchronized (lock) {
                 if (e6 == 0 && bearingE6 >= 0 && !isMovingLocked(now) && !movingSeenThisBoot) {
                     float prevDeg = bearingE6 / 1000000.0f;
@@ -540,20 +771,28 @@ final class AaCompass {
                         return;
                     }
                 }
+                if (bearingE6 >= 0 && e6 > 0 && e6 != bearingE6) {
+                    movingSeenThisBoot = true;
+                }
                 lastSubCompassAt = now;
                 if (e6 != bearingE6) {
                     bearingE6 = e6;
                     bearingSeq++;
+                    changedHeading = true;
                     lock.notifyAll();
                     spawnIdleSave = shouldSpawnIdleSaveLocked(now);
                 }
+                if (isCompassEnabledLocked()) toPublish = bearingE6;
             }
+            if (changedHeading) publishCompassPropertyE6(toPublish);
             if (spawnIdleSave) triggerAsyncSave();
         }
 
         void onNaviGpsHeading(float headingDeg) {
             long now = nowMs();
             boolean spawnIdleSave = false;
+            int toPublish = -1;
+            boolean changedHeading = false;
             synchronized (lock) {
                 if (!isMovingLocked(now)) return;
                 if (now - lastSubCompassAt < SUB_COMPASS_FRESH_MS) return;
@@ -562,16 +801,21 @@ final class AaCompass {
                 if (e6 != bearingE6) {
                     bearingE6 = e6;
                     bearingSeq++;
+                    changedHeading = true;
                     lock.notifyAll();
                     spawnIdleSave = shouldSpawnIdleSaveLocked(now);
                 }
+                if (isCompassEnabledLocked()) toPublish = bearingE6;
             }
+            if (changedHeading) publishCompassPropertyE6(toPublish);
             if (spawnIdleSave) triggerAsyncSave();
         }
 
         void onGpsSample(boolean hasSpeed, float speedMps, boolean hasBearing, float bearingDeg) {
             long now = nowMs();
             boolean spawnIdleSave = false;
+            int toPublish = -1;
+            boolean changedHeading = false;
             synchronized (lock) {
                 if (hasSpeed && speedMps >= STATIONARY_SPEED_MPS) {
                     lastMovingAt = now;
@@ -581,12 +825,15 @@ final class AaCompass {
                         if (e6 >= 0 && e6 != bearingE6) {
                             bearingE6 = e6;
                             bearingSeq++;
+                            changedHeading = true;
                             lock.notifyAll();
                             spawnIdleSave = shouldSpawnIdleSaveLocked(now);
                         }
                     }
                 }
+                if (isCompassEnabledLocked()) toPublish = bearingE6;
             }
+            if (changedHeading) publishCompassPropertyE6(toPublish);
             if (spawnIdleSave) triggerAsyncSave();
         }
 
@@ -638,18 +885,26 @@ final class AaCompass {
         }
 
         void startSession(final ModContext mod, Sink newSink) {
-            startSession(mod, null, newSink);
+            startSession(mod, null, null, newSink);
         }
 
         void startSession(final ModContext mod, Context context, Sink newSink) {
+            startSession(mod, context, null, newSink);
+        }
+
+        void startSession(final ModContext mod, Context context, Object sensorSource, Sink newSink) {
             if (newSink == null) return;
             stopSession();
             final long myGen;
             final Thread t;
+            int toPublish;
             synchronized (lock) {
+                boundMod = mod;
                 myGen = ++sessionGen;
                 sink = newSink;
                 sessionContext = context;
+                sessionSensorSource = sensorSource;
+                toPublish = isCompassEnabledLocked() ? bearingE6 : -1;
                 t = new Thread(new Runnable() {
                     @Override
                     public void run() {
@@ -659,19 +914,24 @@ final class AaCompass {
                 t.setDaemon(true);
                 worker = t;
             }
+            publishCompassPropertyE6(toPublish);
             t.start();
         }
 
         void stopSession() {
             Thread toJoin;
+            int toPublish;
             synchronized (lock) {
                 sessionGen++;
                 sink = null;
                 sessionContext = null;
+                sessionSensorSource = null;
                 toJoin = worker;
                 worker = null;
+                toPublish = isCompassEnabledLocked() ? bearingE6 : -1;
                 lock.notifyAll();
             }
+            publishCompassPropertyE6(toPublish);
             if (toJoin != null && toJoin != Thread.currentThread()) {
                 try {
                     toJoin.join(500L);
@@ -686,49 +946,61 @@ final class AaCompass {
             int lastSentSeq = -1;
             long lastSentAt = 0L;
             int sentCount = 0;
-            int wrapTicks = 0;
+            int wrapChecks = 0;
+            int wrappedTotal = 0;
             boolean loggedFirstSend = false;
+            boolean loggedWrap = false;
             boolean loggedError = false;
 
             while (true) {
                 Sink currentSink;
                 Context ctxSnapshot;
+                Object ssSnapshot;
                 int e6ToSend;
                 int seqSnapshot;
                 boolean missingBearing;
                 synchronized (lock) {
                     if (sessionGen != myGen || sink == null
                             || !mod.enabled() || !mod.settingBoolean("aa_compass", true)) {
+                        boolean clearProp = !mod.enabled() || !mod.settingBoolean("aa_compass", true);
                         if (sessionGen == myGen) {
                             sink = null;
                             sessionContext = null;
+                            sessionSensorSource = null;
                             worker = null;
                         }
+                        if (clearProp) publishCompassPropertyE6(-1);
                         return;
                     }
                     missingBearing = (bearingE6 < 0);
                     ctxSnapshot = sessionContext;
-                    if (missingBearing) {
-                        if (ctxSnapshot != null && wrapTicks < 12) {
-                            wrapTicks++;
-                        } else {
-                            ctxSnapshot = null;
-                        }
-                    }
+                    ssSnapshot = sessionSensorSource;
                 }
 
-                if (missingBearing && ctxSnapshot != null) {
-                    wrapLocationListeners(ctxSnapshot, this, mod);
+                if (missingBearing && (ctxSnapshot != null || ssSnapshot != null)
+                        && (wrappedTotal == 0 || (wrapChecks % 8) == 0)) {
+                    wrapChecks++;
+                    int w = wrapLocationListeners(ctxSnapshot, ssSnapshot, this, mod);
+                    if (w > 0) {
+                        wrappedTotal += w;
+                        if (!loggedWrap) {
+                            loggedWrap = true;
+                            mod.log("Android Auto: stationary GPS bearing locked to car compass");
+                        }
+                    }
                 }
 
                 synchronized (lock) {
                     if (sessionGen != myGen || sink == null
                             || !mod.enabled() || !mod.settingBoolean("aa_compass", true)) {
+                        boolean clearProp = !mod.enabled() || !mod.settingBoolean("aa_compass", true);
                         if (sessionGen == myGen) {
                             sink = null;
                             sessionContext = null;
+                            sessionSensorSource = null;
                             worker = null;
                         }
+                        if (clearProp) publishCompassPropertyE6(-1);
                         return;
                     }
                     if (bearingE6 < 0) {
@@ -745,16 +1017,26 @@ final class AaCompass {
                     }
                     currentSink = sink;
                     ctxSnapshot = sessionContext;
+                    ssSnapshot = sessionSensorSource;
                     e6ToSend = bearingE6;
                     seqSnapshot = bearingSeq;
                 }
 
-                if (ctxSnapshot != null && wrapTicks < 12) {
-                    wrapTicks++;
-                    wrapLocationListeners(ctxSnapshot, this, mod);
+                if ((ctxSnapshot != null || ssSnapshot != null)
+                        && (wrappedTotal == 0 || (wrapChecks % 8) == 0)) {
+                    wrapChecks++;
+                    int w = wrapLocationListeners(ctxSnapshot, ssSnapshot, this, mod);
+                    if (w > 0) {
+                        wrappedTotal += w;
+                        if (!loggedWrap) {
+                            loggedWrap = true;
+                            mod.log("Android Auto: stationary GPS bearing locked to car compass");
+                        }
+                    }
                 }
 
                 try {
+                    publishCompassPropertyE6(e6ToSend);
                     currentSink.sendCompass(e6ToSend);
                     lastSentSeq = seqSnapshot;
                     lastSentAt = System.nanoTime() / 1000000L;
